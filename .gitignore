@@ -1,0 +1,23 @@
+# =============================================================================
+# GITIGNORE - Media Stack
+# =============================================================================
+# Ignore everything by default
+*
+
+# But include these files
+!.gitignore
+!.env.example
+!README.md
+!docker-compose.yml
+
+# Ignore all directories (config folders contain sensitive data)
+*/
+
+# Ignore sensitive files
+.env
+*.log
+*.bak
+
+# OS files
+.DS_Store
+Thumbs.db

@@ -1,0 +1,277 @@
+services:
+  # =============================================================================
+  # VPN CONTAINER - Gluetun (WireGuard)
+  # =============================================================================
+  # Creates a VPN tunnel for qBittorrent to protect torrent traffic
+  # Uses WireGuard protocol (faster and lighter than OpenVPN)
+  # All traffic from qBittorrent goes through this VPN tunnel
+  qbittorrent-vpn:
+    image: qmcgaw/gluetun
+    container_name: qbittorrent-vpn
+    cap_add:
+      - NET_ADMIN  # Required for VPN to create network interfaces
+    devices:
+      - /dev/net/tun  # Required for VPN tunnel
+    ports:
+      # Expose ports for qBittorrent (which shares this network stack)
+      - ${QBITTORRENT_PORT}:8080        # qBittorrent WebUI
+      - ${TORRENT_PORT}:6881            # P2P TCP
+      - ${TORRENT_PORT}:6881/udp        # P2P UDP
+    environment:
+      # VPN Configuration (WireGuard custom config)
+      - VPN_SERVICE_PROVIDER=custom
+      - VPN_TYPE=wireguard
+      - WIREGUARD_PRIVATE_KEY=${WIREGUARD_PRIVATE_KEY}
+      - WIREGUARD_ADDRESSES=${WIREGUARD_ADDRESSES}
+      - VPN_ENDPOINT_IP=${VPN_ENDPOINT_IP}
+      - VPN_ENDPOINT_PORT=${VPN_ENDPOINT_PORT}
+      - WIREGUARD_PUBLIC_KEY=${WIREGUARD_PUBLIC_KEY}
+      
+      # Firewall: allow incoming connections on these ports
+      - FIREWALL_INPUT_PORTS=${QBITTORRENT_PORT},${TORRENT_PORT}
+      
+      # DNS Configuration
+      - DOT=off                   # Disable DNS over TLS
+      - DNS_ADDRESS=1.1.1.1       # Use Cloudflare DNS
+      
+      - TZ=${TZ}
+    networks:
+      - media_net
+    restart: unless-stopped
+
+  # =============================================================================
+  # TORRENT CLIENT - qBittorrent
+  # =============================================================================
+  # Downloads torrents via the VPN tunnel (network_mode: service:qbittorrent-vpn)
+  # All traffic is automatically routed through Gluetun VPN
+  # WebUI accessible at http://localhost:8080
+  qbittorrent:
+    image: lscr.io/linuxserver/qbittorrent
+    container_name: qbittorrent
+    network_mode: "service:qbittorrent-vpn"  # Share network with VPN container
+    environment:
+      - PUID=${PUID}                # Run as this user ID
+      - PGID=${PGID}                # Run as this group ID
+      - TZ=${TZ}
+      - WEBUI_PORT=8080
+    volumes:
+      - ./qbittorrent/config:/config              # qBittorrent settings
+      - ${MEDIA_ROOT}:${MEDIA_ROOT}               # Full media storage access
+    depends_on:
+      - qbittorrent-vpn  # Start VPN first
+    restart: unless-stopped
+
+  # =============================================================================
+  # INDEXER MANAGER - Prowlarr
+  # =============================================================================
+  # Manages torrent indexers/trackers for all *arr apps
+  # Automatically syncs indexers to Radarr, Sonarr, etc.
+  # WebUI: http://localhost:9696
+  prowlarr:
+    image: lscr.io/linuxserver/prowlarr
+    container_name: prowlarr
+    ports:
+      - ${PROWLARR_PORT}:9696
+    environment:
+      - PUID=${PUID}
+      - PGID=${PGID}
+      - TZ=${TZ}
+    volumes:
+      - ./prowlarr/config:/config
+    networks:
+      - media_net    # Connect to qBittorrent
+      - proxy_net    # Expose via reverse proxy
+    restart: unless-stopped
+
+  # =============================================================================
+  # MOVIE MANAGER - Radarr
+  # =============================================================================
+  # Automatically searches, downloads, and organizes movies
+  # Monitors wanted movies and sends to qBittorrent via Prowlarr
+  # WebUI: http://localhost:7878
+  radarr:
+    image: lscr.io/linuxserver/radarr
+    container_name: radarr
+    ports:
+      - ${RADARR_PORT}:7878
+    environment:
+      - PUID=${PUID}
+      - PGID=${PGID}
+      - TZ=${TZ}
+    volumes:
+      - ./radarr/config:/config
+      - ${MEDIA_ROOT}:${MEDIA_ROOT}      # Access to all media
+      - ${MOVIES_PATH}:/movies            # Movie library location
+    networks:
+      - media_net
+      - proxy_net
+    restart: unless-stopped
+
+  # =============================================================================
+  # TV SHOW MANAGER - Sonarr
+  # =============================================================================
+  # Automatically searches, downloads, and organizes TV shows
+  # Monitors TV series for new episodes and sends to qBittorrent
+  # WebUI: http://localhost:8989
+  sonarr:
+    image: lscr.io/linuxserver/sonarr
+    container_name: sonarr
+    ports:
+      - ${SONARR_PORT}:8989
+    environment:
+      - PUID=${PUID}
+      - PGID=${PGID}
+      - TZ=${TZ}
+    volumes:
+      - ./sonarr/config:/config
+      - ${MEDIA_ROOT}:${MEDIA_ROOT}
+      - ${TV_SHOWS_PATH}:/tv              # TV shows library location
+    networks:
+      - media_net
+      - proxy_net
+    restart: unless-stopped
+
+  # =============================================================================
+  # SUBTITLE MANAGER - Bazarr
+  # =============================================================================
+  # Automatically downloads subtitles for movies and TV shows
+  # Integrates with Radarr and Sonarr to find missing subtitles
+  # WebUI: http://localhost:6767
+  bazarr:
+    image: lscr.io/linuxserver/bazarr
+    container_name: bazarr
+    restart: unless-stopped
+    ports:
+      - ${BAZARR_PORT}:6767
+    environment:
+      - PUID=${PUID}
+      - PGID=${PGID}
+      - TZ=${TZ}
+    volumes:
+      - ./bazarr/config:/config
+      - ${MOVIES_PATH}:/movies            # Access to movie files
+      - ${TV_SHOWS_PATH}:/tv              # Access to TV show files
+    networks:
+      - media_net
+      - proxy_net
+
+  # =============================================================================
+  # MEDIA SERVER - Jellyfin
+  # =============================================================================
+  # Streams your media library (movies, TV shows) to devices
+  # Open-source alternative to Plex
+  # WebUI: http://localhost:8096
+  jellyfin:
+    image: jellyfin/jellyfin
+    container_name: jellyfin
+    ports:
+      - ${JELLYFIN_PORT}:8096
+    volumes:
+      - ./jellyfin/config:/config         # Jellyfin configuration
+      - ./jellyfin/cache:/cache           # Transcoding cache
+      - ${MOVIES_PATH}:/media/movies      # Movie library (read-only)
+      - ${TV_SHOWS_PATH}:/media/shows     # TV show library (read-only)
+    networks:
+      - media_net
+      - proxy_net
+    restart: unless-stopped
+
+  # =============================================================================
+  # REQUEST MANAGER - Jellyseerr
+  # =============================================================================
+  # User-friendly interface for requesting movies/TV shows
+  # Automatically sends requests to Radarr/Sonarr
+  # WebUI: http://localhost:5055
+  jellyseerr:
+    image: fallenbagel/jellyseerr:latest
+    container_name: jellyseerr
+    ports:
+      - ${JELLYSEERR_PORT}:5055
+    volumes:
+      - ./jellyseerr/config:/app/config
+    networks:
+      - media_net
+      - proxy_net
+    restart: unless-stopped
+
+  # =============================================================================
+  # CLOUDFLARE BYPASS - FlareSolverr
+  # =============================================================================
+  # Bypasses Cloudflare protection for Prowlarr indexers
+  # Required for some torrent sites that use Cloudflare
+  # API: http://localhost:8191
+  flaresolverr:
+    image: ghcr.io/flaresolverr/flaresolverr:latest
+    container_name: flaresolverr
+    environment:
+      - LOG_LEVEL=info
+      - TZ=${TZ}
+    ports:
+      - ${FLARESOLVERR_PORT}:8191
+    networks:
+      - media_net
+    restart: unless-stopped
+  
+  # =============================================================================
+  # DISCORD BOT - Requestrr
+  # =============================================================================
+  # Allows requesting movies/TV shows via Discord commands
+  # Integrates with Radarr/Sonarr for automated requests
+  # WebUI: http://localhost:4545
+  requestrr:
+    image: darkalfx/requestrr
+    container_name: requestrr
+    restart: unless-stopped
+    ports:
+      - ${REQUESTRR_PORT}:4545
+    volumes:
+      - ./requestrr:/root/config
+    networks:
+      - media_net
+      - proxy_net
+
+  # =============================================================================
+  # LIBRARY SCANNER - Autoscan
+  # =============================================================================
+  # Automatically triggers Jellyfin library scans when new media is added
+  # Receives webhooks from Radarr/Sonarr and scans only changed folders
+  # API: http://localhost:3030
+  autoscan:
+    image: cloudb0x/autoscan:latest
+    container_name: autoscan
+    restart: unless-stopped
+    ports:
+      - ${AUTOSCAN_PORT}:3030
+    volumes:
+      - ./autoscan/config:/config
+      - ${MEDIA_ROOT}:/data               # Same paths as Jellyfin
+    networks:
+      - media_net
+
+  # =============================================================================
+  # CUSTOM DISCORD BOT - Media Manager Bot (Optional)
+  # =============================================================================
+  # Your custom Discord bot for media stack management
+  # Build from local ../manager-media-bot directory
+  media-manager-bot:
+    build: ../manager-media-bot
+    container_name: media-manager-bot
+    restart: unless-stopped
+    env_file:
+      - ../manager-media-bot/.env         # Separate .env for bot credentials
+    networks:
+      - media_net
+
+
+# =============================================================================
+# NETWORKS
+# =============================================================================
+# These networks must be created externally before running docker-compose:
+# docker network create media_net
+# docker network create proxy_net
+
+networks:
+  media_net:
+    external: true      # Internal network for inter-container communication
+  proxy_net:
+    external: true      # Network for reverse proxy (Nginx Proxy Manager, Traefik, etc.)
